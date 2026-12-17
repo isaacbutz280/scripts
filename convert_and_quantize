@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+LLAMA_CPP_REPO="$HOME/.cache/llama.cpp"
+VENV="$HOME/.cache/llama.cpp-convert/.venv"
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+PYTHON_SCRIPT="${SCRIPT_DIR}/convert_and_quantize.py"
+
+REQUIREMENTS_FILE="${LLAMA_CPP_REPO}/requirements/requirements-convert_hf_to_gguf.txt"
+STATE_FILE="${VENV}/.llama-cpp-commit"
+
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+# ------------------------------------------------------------
+# Validate llama.cpp checkout
+# ------------------------------------------------------------
+
+echo "--- llama.cpp Conversion Environment ---"
+
+if [[ ! -d "$LLAMA_CPP_REPO/.git" ]]; then
+    if [[ -e "$LLAMA_CPP_REPO" ]]; then
+        die "$LLAMA_CPP_REPO exists but is not a Git repository."
+    fi
+
+    echo "Cloning llama.cpp..."
+    mkdir -p "$(dirname "$LLAMA_CPP_REPO")"
+
+    git clone \
+        https://github.com/ggml-org/llama.cpp.git \
+        "$LLAMA_CPP_REPO"
+fi
+
+[[ -f "$LLAMA_CPP_REPO/convert_hf_to_gguf.py" ]] ||
+    die "Hugging Face converter not found."
+
+[[ -f "$REQUIREMENTS_FILE" ]] ||
+    die "Converter requirements file not found: $REQUIREMENTS_FILE"
+
+[[ -f "$PYTHON_SCRIPT" ]] ||
+    die "Python script not found: $PYTHON_SCRIPT"
+
+CURRENT_COMMIT="$(git -C "$LLAMA_CPP_REPO" rev-parse HEAD)"
+
+echo "Repository: $LLAMA_CPP_REPO"
+echo "Commit:     $CURRENT_COMMIT"
+
+# ------------------------------------------------------------
+# Find supported Python interpreter
+# ------------------------------------------------------------
+
+if [[ ! -x "$VENV/bin/python" ]]; then
+    PYTHON_BIN=""
+
+    for version in 3.14 3.13 3.12 3.11 3.10; do
+        if command -v "python${version}" >/dev/null 2>&1; then
+            PYTHON_BIN="$(command -v "python${version}")"
+            break
+        fi
+    done
+
+    [[ -n "$PYTHON_BIN" ]] ||
+        die "Python 3.10-3.14 not found. Install a supported Python version."
+
+    echo "Creating virtual environment using $PYTHON_BIN..."
+
+    mkdir -p "$(dirname "$VENV")"
+    "$PYTHON_BIN" -m venv "$VENV"
+fi
+
+VENV_PYTHON="$VENV/bin/python"
+VENV_PIP="$VENV/bin/pip"
+
+# Validate Python version.
+"$VENV_PYTHON" -c '
+import sys
+
+if not (3, 10) <= sys.version_info[:2] < (3, 15):
+    raise SystemExit(
+        f"Unsupported Python version: {sys.version.split()[0]}. "
+        "Remove ~/.venvs/llama-convert and rerun with Python 3.10-3.14."
+    )
+'
+
+echo "Python: $("$VENV_PYTHON" --version)"
+echo "Environment: $VENV"
+
+# ------------------------------------------------------------
+# Install/update dependencies
+# ------------------------------------------------------------
+
+INSTALLED_COMMIT=""
+
+if [[ -f "$STATE_FILE" ]]; then
+    INSTALLED_COMMIT="$(cat "$STATE_FILE")"
+fi
+
+if [[ "$INSTALLED_COMMIT" != "$CURRENT_COMMIT" ]]; then
+    echo
+    echo "--- Installing Conversion Dependencies ---"
+
+    "$VENV_PYTHON" -m pip install --upgrade pip
+
+    # Install the dependencies declared specifically for
+    # convert_hf_to_gguf.py
+    "$VENV_PIP" install \
+        -r "$REQUIREMENTS_FILE"
+
+    # Use the GGUF Python package from our shared checkout.
+    "$VENV_PIP" install \
+        --editable "$LLAMA_CPP_REPO/gguf-py"
+
+    # Gemma 4 requires Transformers 5, whereas llama.cpp's
+    # compatibility requirements currently pin Transformers 4.
+    "$VENV_PIP" install \
+        --upgrade "transformers>=5.5.0"
+
+    # The main Python script uses huggingface_hub directly.
+    "$VENV_PIP" install \
+        --upgrade huggingface_hub
+
+    echo "Dependencies installed."
+
+else
+    echo
+    echo "Dependencies already installed for this llama.cpp revision."
+fi
+
+# ------------------------------------------------------------
+# Verify environment
+# ------------------------------------------------------------
+
+echo
+echo "--- Verifying Conversion Environment ---"
+
+"$VENV_PYTHON" -c '
+import torch
+import transformers
+import huggingface_hub
+import gguf
+
+print("PyTorch:", torch.__version__)
+print("Transformers:", transformers.__version__)
+print("Hugging Face Hub:", huggingface_hub.__version__)
+print("GGUF: OK")
+
+if tuple(map(int, transformers.__version__.split(".")[:2])) < (5, 5):
+    raise SystemExit("Transformers 5.5 or newer is required for Gemma 4.")
+'
+
+# Record the revision only after successful installation and verification.
+if [[ "$INSTALLED_COMMIT" != "$CURRENT_COMMIT" ]]; then
+    printf '%s\n' "$CURRENT_COMMIT" > "$STATE_FILE"
+fi
+
+# ------------------------------------------------------------
+# Launch conversion script
+# ------------------------------------------------------------
+
+echo
+echo "--- Starting Model Conversion ---"
+
+exec "$VENV_PYTHON" "$PYTHON_SCRIPT" "$@"

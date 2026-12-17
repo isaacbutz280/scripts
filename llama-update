@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="$HOME/.cache/llama.cpp"
+INSTALL="$HOME/.local"
+
+if [[ ! -d "$REPO/.git" ]]; then
+    echo "Cloning llama.cpp..."
+    mkdir -p "$(dirname "$REPO")"
+    git clone https://github.com/ggml-org/llama.cpp.git "$REPO"
+else
+    echo "Updating llama.cpp..."
+    git -C "$REPO" pull --ff-only
+fi
+
+cd "$REPO"
+
+echo "Configuring Vulkan Release build..."
+cmake -B build \
+    -DGGML_VULKAN=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib64'
+
+echo "Building llama.cpp..."
+cmake --build build -j"$(nproc)"
+
+echo "Installing to $INSTALL..."
+cmake --install build --prefix "$INSTALL"
+
+echo "Update complete!"
