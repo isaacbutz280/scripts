@@ -1,0 +1,802 @@
+#!/usr/bin/env python
+"""
+file-fetch.py
+
+Recursively search a directory tree for files matching a glob pattern,
+copy unique files into an archive directory, and maintain a Markdown
+database for audit and provenance tracking.
+
+Features
+========
+
+- Recursive search
+- Arbitrary glob patterns (*.vsix, *.zip, *.pdf, etc.)
+- SHA256 content hashing
+- Markdown database support
+- Duplicate detection
+- Audit trail of:
+    - Stored filename
+    - Original filename
+    - Original source path
+    - Retrieval timestamp
+    - File size
+    - SHA256 hash
+- Interactive conflict resolution
+- Force overwrite mode
+- Dry-run mode
+- Detailed summary output
+
+Duplicate Handling Rules
+========================
+
+1. Same content, same name
+   -----------------------
+   Existing file already archived.
+
+   Action:
+       Ignore
+
+2. Same content, different name
+   ----------------------------
+   Content already exists under another filename.
+
+   Action:
+       Ignore
+       Keep previously archived copy.
+
+3. Different content, same name
+   ----------------------------
+   A file with this name already exists, but contents differ.
+
+   User is prompted:
+
+       [o] overwrite existing archive entry
+       [r] rename and keep both copies
+       [i] ignore new file
+
+   If --force (-f) is supplied:
+
+       overwrite automatically
+
+4. Different content, different name
+   ---------------------------------
+   Entirely new file.
+
+   Action:
+       Add
+
+Database Behavior
+=================
+
+When a markdown database is supplied with:
+
+    -d archive.md
+
+the script:
+
+    - loads existing records
+    - evaluates duplicates against both existing records
+      and files discovered during the current run
+    - updates the database when processing completes
+
+When no database is supplied:
+
+    - records exist only in memory
+    - duplicate detection still works during the run
+    - resulting markdown table is written to stdout
+
+Dry Run
+=======
+
+Dry-run mode:
+
+    -n
+    --dry-run
+
+or
+
+    --dry-run
+
+Performs all duplicate detection and decision making
+without:
+
+    - copying files
+    - overwriting files
+    - modifying the markdown database
+
+Useful for previewing large archival operations.
+
+Examples
+========
+
+Print markdown to stdout:
+
+    file-fetch.py "*.vsix" C:/Downloads
+
+Maintain markdown database:
+
+    file-fetch.py \
+        -d archive.md \
+        "*.vsix" \
+        C:/Downloads
+
+Specify output archive directory:
+
+    file-fetch.py \
+        -d archive.md \
+        -o archive \
+        "*.vsix" \
+        C:/Downloads
+
+Force overwrite filename conflicts:
+
+    file-fetch.py \
+        -f \
+        -d archive.md \
+        -o archive \
+        "*.vsix" \
+        C:/Downloads
+
+Preview operation:
+
+    file-fetch.py \
+        --dry-run \
+        -d archive.md \
+        -o archive \
+        "*.vsix" \
+        C:/Downloads
+"""
+
+import argparse
+import fnmatch
+import hashlib
+import os
+import shutil
+import sys
+
+from dataclasses import dataclass
+from datetime import datetime
+
+
+# ============================================================================
+# Data Model
+# ============================================================================
+
+
+@dataclass
+class Entry:
+    """
+    Single archive/database entry.
+    """
+
+    stored_name: str
+    original_name: str
+    original_path: str
+    timestamp: str
+    size: int
+    sha256: str
+
+
+# ============================================================================
+# Markdown Table Definitions
+# ============================================================================
+
+MARKDOWN_HEADER = (
+    "| Stored Name | Original Name | Original Path | Retrieved | Size | SHA256 |\n"
+    "|-------------|---------------|---------------|-----------|------|--------|\n"
+)
+
+
+# ============================================================================
+# Hashing Helpers
+# ============================================================================
+
+
+def sha256_file(path):
+    """
+    Compute SHA256 hash of a file.
+
+    Reads in chunks to support large files efficiently.
+
+    Parameters
+    ----------
+    path : str
+
+    Returns
+    -------
+    str
+        Hex-encoded SHA256 digest.
+    """
+
+    digest = hashlib.sha256()
+
+    with open(path, "rb") as infile:
+        while True:
+            chunk = infile.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+# ============================================================================
+# Search Helpers
+# ============================================================================
+
+
+def discover_files(root, pattern):
+    """
+    Recursively find files matching a glob pattern.
+
+    Parameters
+    ----------
+    root : str
+        Root search directory.
+
+    pattern : str
+        Glob pattern.
+
+    Yields
+    ------
+    str
+        Full path to matching file.
+    """
+
+    for current_root, _, files in os.walk(root):
+
+        for filename in files:
+
+            if fnmatch.fnmatch(filename, pattern):
+                yield os.path.join(current_root, filename)
+
+
+# ============================================================================
+# Markdown Database Functions
+# ============================================================================
+
+
+def parse_markdown_database(path):
+    """
+    Parse archive records from markdown.
+
+    Any malformed entries are skipped.
+
+    Parameters
+    ----------
+    path : str
+
+    Returns
+    -------
+    list[Entry]
+    """
+
+    if not os.path.exists(path):
+        return []
+
+    entries = []
+
+    with open(path, "r", encoding="utf-8") as infile:
+
+        for line in infile:
+
+            line = line.strip()
+
+            if not line.startswith("|"):
+                continue
+
+            if "---" in line:
+                continue
+
+            if "Stored Name" in line:
+                continue
+
+            columns = [c.strip() for c in line.split("|")[1:-1]]
+
+            if len(columns) != 6:
+                continue
+
+            try:
+                entries.append(
+                    Entry(
+                        stored_name=columns[0],
+                        original_name=columns[1],
+                        original_path=columns[2],
+                        timestamp=columns[3],
+                        size=int(columns[4]),
+                        sha256=columns[5],
+                    )
+                )
+            except Exception:
+                pass
+
+    return entries
+
+
+def generate_markdown(entries):
+    """
+    Create markdown table text from entries.
+
+    Parameters
+    ----------
+    entries : list[Entry]
+
+    Returns
+    -------
+    str
+    """
+
+    lines = MARKDOWN_HEADER.rstrip().splitlines()
+
+    for entry in sorted(
+        entries,
+        key=lambda e: e.stored_name.lower()
+    ):
+        lines.append(
+            f"| {entry.stored_name} | "
+            f"{entry.original_name} | "
+            f"{entry.original_path} | "
+            f"{entry.timestamp} | "
+            f"{entry.size} | "
+            f"{entry.sha256} |"
+        )
+
+    return "\n".join(lines)
+
+
+def write_markdown_database(path, entries):
+    """
+    Write archive data to markdown database.
+
+    Parameters
+    ----------
+    path : str
+
+    entries : list[Entry]
+    """
+
+    with open(path, "w", encoding="utf-8") as outfile:
+        outfile.write(generate_markdown(entries))
+        outfile.write("\n")
+
+
+# ============================================================================
+# Entry Lookup Functions
+# ============================================================================
+
+
+def find_by_hash(entries, sha256_hash):
+    """
+    Find an entry by content hash.
+    """
+
+    for entry in entries:
+        if entry.sha256 == sha256_hash:
+            return entry
+
+    return None
+
+
+def find_by_original_name(entries, filename):
+    """
+    Find an entry by original filename.
+    """
+
+    for entry in entries:
+        if entry.original_name.lower() == filename.lower():
+            return entry
+
+    return None
+
+
+def remove_entry(entries, target):
+    """
+    Remove an entry from a list in-place.
+    """
+
+    entries[:] = [e for e in entries if e is not target]
+
+
+# ============================================================================
+# Filename Helpers
+# ============================================================================
+
+
+def next_available_name(output_dir, filename):
+    """
+    Generate a unique filename inside the archive directory.
+
+    Example:
+
+        extension.vsix
+        extension-2.vsix
+        extension-3.vsix
+
+    Parameters
+    ----------
+    output_dir : str
+
+    filename : str
+
+    Returns
+    -------
+    str
+    """
+
+    stem, ext = os.path.splitext(filename)
+
+    candidate = filename
+    counter = 2
+
+    while os.path.exists(os.path.join(output_dir, candidate)):
+        candidate = f"{stem}-{counter}{ext}"
+        counter += 1
+
+    return candidate
+
+
+# ============================================================================
+# Copy Helper
+# ============================================================================
+
+
+def copy_file(dry_run, source, target):
+    """
+    Copy file unless dry-run mode is enabled.
+
+    Parameters
+    ----------
+    dry_run : bool
+
+    source : str
+
+    target : str
+    """
+
+    if dry_run:
+        return
+
+    shutil.copy2(source, target)
+
+
+# ============================================================================
+# User Prompting
+# ============================================================================
+
+
+def prompt_duplicate(filename):
+    """
+    Prompt the user for duplicate resolution.
+
+    Returns
+    -------
+    str
+
+    One of:
+
+        o
+        r
+        i
+    """
+
+    while True:
+
+        response = input(
+            f"\nConflict detected for '{filename}'.\n\n"
+            f"Existing archived file has the same name "
+            f"but different content.\n\n"
+            f"[o] overwrite existing record\n"
+            f"[r] rename and keep both\n"
+            f"[i] ignore\n\n"
+            f"Selection: "
+        ).strip().lower()
+
+        if response in ("o", "r", "i"):
+            return response
+
+
+# ============================================================================
+# Main
+# ============================================================================
+
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        prog="file-fetch",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__,
+    )
+
+    parser.add_argument(
+        "-d",
+        "--database",
+        help="Markdown database file."
+    )
+
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="fetched",
+        help=(
+            "Archive directory used to store retrieved files. "
+            "Default: fetched"
+        )
+    )
+
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help=(
+            "Automatically overwrite files that have the same "
+            "filename but different content."
+        )
+    )
+
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Perform all duplicate detection and reporting "
+            "without copying files or modifying the database."
+        )
+    )
+
+    parser.add_argument(
+        "pattern",
+        help="Glob pattern such as '*.vsix', '*.zip', etc."
+    )
+
+    parser.add_argument(
+        "search_root",
+        help="Root directory to search recursively."
+    )
+
+    args = parser.parse_args()
+
+    os.makedirs(args.output, exist_ok=True)
+
+    if args.dry_run:
+        print(
+            "[DRY-RUN] No files will be copied. "
+            "No database changes will be written.\n"
+        )
+
+    if args.database:
+        entries = parse_markdown_database(args.database)
+    else:
+        entries = []
+
+    scanned = 0
+    added = 0
+    ignored = 0
+    overwritten = 0
+    renamed = 0
+
+    for source_path in discover_files(
+        args.search_root,
+        args.pattern
+    ):
+
+        scanned += 1
+
+        filename = os.path.basename(source_path)
+        file_hash = sha256_file(source_path)
+        file_size = os.path.getsize(source_path)
+
+        hash_match = find_by_hash(entries, file_hash)
+        name_match = find_by_original_name(entries, filename)
+
+        # ------------------------------------------------------------------
+        # Rule 1 + Rule 2
+        # Same content regardless of name.
+        # ------------------------------------------------------------------
+
+        if hash_match:
+
+            print(
+                f"[IGNORE] {filename} "
+                f"(content already archived as "
+                f"{hash_match.stored_name})"
+            )
+
+            ignored += 1
+            continue
+
+        # ------------------------------------------------------------------
+        # Rule 3
+        # Different content, same filename.
+        # ------------------------------------------------------------------
+
+        if name_match:
+
+            if args.force:
+                action = "o"
+            else:
+                action = prompt_duplicate(filename)
+
+            # --------------------------------------------------------------
+            # IGNORE
+            # --------------------------------------------------------------
+
+            if action == "i":
+
+                print(
+                    f"[IGNORE] {filename}"
+                )
+
+                ignored += 1
+                continue
+
+            # --------------------------------------------------------------
+            # RENAME
+            # --------------------------------------------------------------
+
+            if action == "r":
+
+                stored_name = next_available_name(
+                    args.output,
+                    filename
+                )
+
+                copy_file(
+                    args.dry_run,
+                    source_path,
+                    os.path.join(args.output, stored_name)
+                )
+
+                entries.append(
+                    Entry(
+                        stored_name=stored_name,
+                        original_name=filename,
+                        original_path=os.path.abspath(source_path),
+                        timestamp=datetime.now().isoformat(),
+                        size=file_size,
+                        sha256=file_hash,
+                    )
+                )
+
+                action_text = (
+                    "WOULD RENAME"
+                    if args.dry_run
+                    else "RENAME"
+                )
+
+                print(
+                    f"[{action_text}] "
+                    f"{filename} -> {stored_name}"
+                )
+
+                added += 1
+                renamed += 1
+                continue
+
+            # --------------------------------------------------------------
+            # OVERWRITE
+            # --------------------------------------------------------------
+
+            remove_entry(entries, name_match)
+
+            target_path = os.path.join(
+                args.output,
+                name_match.stored_name
+            )
+
+            copy_file(
+                args.dry_run,
+                source_path,
+                target_path
+            )
+
+            entries.append(
+                Entry(
+                    stored_name=name_match.stored_name,
+                    original_name=filename,
+                    original_path=os.path.abspath(source_path),
+                    timestamp=datetime.now().isoformat(),
+                    size=file_size,
+                    sha256=file_hash,
+                )
+            )
+
+            action_text = (
+                "WOULD OVERWRITE"
+                if args.dry_run
+                else "OVERWRITE"
+            )
+
+            print(
+                f"[{action_text}] {filename}"
+            )
+
+            overwritten += 1
+            continue
+
+        # ------------------------------------------------------------------
+        # Rule 4
+        # New unique file.
+        # ------------------------------------------------------------------
+
+        stored_name = next_available_name(
+            args.output,
+            filename
+        )
+
+        copy_file(
+            args.dry_run,
+            source_path,
+            os.path.join(args.output, stored_name)
+        )
+
+        entries.append(
+            Entry(
+                stored_name=stored_name,
+                original_name=filename,
+                original_path=os.path.abspath(source_path),
+                timestamp=datetime.now().isoformat(),
+                size=file_size,
+                sha256=file_hash,
+            )
+        )
+
+        action_text = (
+            "WOULD ADD"
+            if args.dry_run
+            else "ADD"
+        )
+
+        print(
+            f"[{action_text}] {stored_name}"
+        )
+
+        added += 1
+
+    # =========================================================================
+    # Output Results
+    # =========================================================================
+
+    if args.database:
+
+        if args.dry_run:
+
+            print(
+                f"\n[DRY-RUN] Database would be updated: "
+                f"{args.database}"
+            )
+
+            print()
+            print(generate_markdown(entries))
+
+        else:
+
+            write_markdown_database(
+                args.database,
+                entries
+            )
+
+            print(
+                f"\nDatabase updated: {args.database}"
+            )
+
+    else:
+
+        print()
+        print(generate_markdown(entries))
+
+    print()
+    print("-" * 65)
+    print(f"Files scanned : {scanned}")
+    print(f"Added         : {added}")
+    print(f"Ignored       : {ignored}")
+    print(f"Overwritten   : {overwritten}")
+    print(f"Renamed       : {renamed}")
+    print(f"Total entries : {len(entries)}")
+    print("-" * 65)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
